@@ -75,7 +75,7 @@ class AutoHardwareOptimizer:
                 env_name = "cuda_linux"
 
             # Precision selection: bfloat16 for Ampere/Ada/Hopper, float16 for Volta/Turing/Tesla T4
-            if torch.cuda.is_bf16_supported():
+            if torch.cuda.is_bf16_supported(including_emulation=False):
                 torch_dtype = torch.bfloat16
             else:
                 torch_dtype = torch.float16

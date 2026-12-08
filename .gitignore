@@ -90,6 +90,7 @@ datasets/*
 !datasets/prompts_v1.jsonl
 !datasets/validation.jsonl
 !datasets/test.jsonl
+!datasets/studies/
 *.metadata.json
 
 # Large files
@@ -116,4 +117,3 @@ brain/
 *task.md*
 *walkthrough.md*
 tmp/
-

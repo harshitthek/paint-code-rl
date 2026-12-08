@@ -63,35 +63,13 @@ def main():
     parser.add_argument('--checkpoint-dir', type=str, default='artifacts/checkpoints',
                         help='Directory for saving checkpoints')
     parser.add_argument('--no-renderer', action='store_true',
-                        help='Skip renderer startup (syntax reward only)')
+                        help='Deprecated: visual training requires a renderer')
     args = parser.parse_args()
+    if args.no_renderer:
+        parser.error("Visual training requires the renderer; omit --no-renderer")
     
-    # Multi-GPU saturation under --max:
-    # If multiple CUDA GPUs are available, mode is 'train' or 'one_step', and not already inside torchrun/distributed runner,
-    # automatically re-exec under torch.distributed.run for distributed multi-GPU training at full hardware efficiency!
-    import torch
-    if (
-        args.max
-        and torch.cuda.is_available()
-        and torch.cuda.device_count() > 1
-        and "LOCAL_RANK" not in os.environ
-        and not os.environ.get("DISABLE_TORCHRUN")
-    ):
-        import subprocess
-        num_gpus = torch.cuda.device_count()
-        print(f"\n🚀 [--max] Detected {num_gpus} CUDA GPUs! Spawning distributed runner across all {num_gpus} GPUs...")
-        cmd = [
-            sys.executable,
-            "-m",
-            "torch.distributed.run",
-            f"--nproc_per_node={num_gpus}",
-            "--master_port=29500",
-            os.path.abspath(__file__),
-            *sys.argv[1:]
-        ]
-        res = subprocess.run(cmd)
-        sys.exit(res.returncode)
-
+    # Single-process training leaves the other GPU available for the image scorer.
+    # Explicit torchrun launches remain supported.
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
     if local_rank == 0:
         _print_system_info()
@@ -107,9 +85,7 @@ def main():
             if renderer.ensure_started(max_wait_sec=15):
                 print("[OK] Renderer ready")
             else:
-                print("[WARN] Renderer failed to start (will use syntax reward only)")
-                print("   Fix: cd renderer && npm install && node server.js")
-                renderer = None
+                raise RuntimeError("Renderer startup failed; see artifacts/logs/renderer.log")
         else:
             # Secondary ranks wait for rank 0 to establish the renderer daemon
             for _ in range(30):

@@ -7,7 +7,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%20%7C%203.11-blue.svg)](pyproject.toml)
 
-> A research platform for training language models to generate executable generative art programs (`p5.js` / `p5.brush`) using reinforcement learning (GRPO), a 5-tier verifiable visual reward matrix, and interactive cyclic continuous training.
+## Kaggle drawing study
+
+On Kaggle T4, the untuned model rendered 0/22 sketches, a supervised adapter rendered 9/22, and the same adapter with worked examples rendered 16/22. Fifteen guided canvases passed the visibility check. Several still missed the requested subject. See the [research review](docs/research/KAGGLE_DRAWING_REVIEW.md) for the images, failure causes and experiment design.
+
+To draw with a saved adapter, run `python scripts/build_kaggle_notebook.py --draw-with PATH_TO_SFT_ADAPTER` and import the resulting `draw-with-adapter.ipynb` on Kaggle. In the last cell, select `MODE = "model"` for a free-form prompt or `MODE = "template"` for an authored composition such as `sails-teal-3`. Both modes export editable JavaScript. To repeat training, run `python scripts/build_kaggle_notebook.py` and import `paint-drawing-study.ipynb`. The [repository notebook](notebooks/kaggle_paint_rl.ipynb) also accepts an attached source ZIP.
+
+The earlier Phase-0 experiment is documented below. Its release metrics and test totals are historical. Current visual training uses strict rendering and a single gated reward callback. The scorer multiplies the configured component sum by prompt alignment and gives invalid or blank outputs zero credit.
 
 ---
 

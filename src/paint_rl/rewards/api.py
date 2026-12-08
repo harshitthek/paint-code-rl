@@ -4,7 +4,7 @@ This module provides get_rewards() as the main entrypoint for the reward pipelin
 All providers are lazily instantiated on first use and cached.
 Weights come from ACTIVE_CONFIG.reward.weights — never hardcoded.
 """
-import uuid
+import os
 import time
 from typing import Optional
 
@@ -13,7 +13,9 @@ from .components import (
     RewardResult,
     CompileRewardComponent,
     AestheticRewardComponent,
-    PairwiseRewardComponent,
+    PromptAlignmentRewardComponent,
+    VisualRichnessRewardComponent,
+    BrushUtilizationRewardComponent,
 )
 from .composer import RewardComposer
 
@@ -43,64 +45,36 @@ def _get_renderer():
 
     from paint_rl.renderer.manager import RendererService
     _renderer = RendererService(
-        host=config.renderer.host,
         port=config.renderer.port,
-        timeout=config.renderer.timeout_ms // 1000,
+        timeout=max(1, config.renderer.timeout_ms // 1000),
     )
     return _renderer
 
 
-def _get_composer() -> RewardComposer:
-    """Lazily create the reward composer with config-driven weights."""
+def make_training_composer(config, scorer=None):
+    """One scoring contract for both single renders and GRPO groups."""
+    if scorer is None:
+        import torch
+        from .aesthetic import CLIPAestheticScorer
+        device = config.aesthetic.device
+        if device == "auto" and torch.cuda.device_count() > 1:
+            device = ("cuda:" + os.environ.get("LOCAL_RANK", "0")
+                      if int(os.environ.get("WORLD_SIZE", "1")) > 1 else "cuda:1")
+        scorer = CLIPAestheticScorer(device=device, model_id=config.aesthetic.model)
+    w = config.reward.weights
+    return RewardComposer([
+        CompileRewardComponent(w.compile),
+        VisualRichnessRewardComponent(w.visual_richness or 0.0),
+        BrushUtilizationRewardComponent(w.brush_utilization or 0.0),
+        PromptAlignmentRewardComponent(w.prompt_alignment or 0.0, scorer),
+        AestheticRewardComponent(w.aesthetic or 0.0, scorer),
+    ], gate_on_alignment=True, min_coverage=config.reward.min_coverage)
+
+
+def _get_composer():
     global _composer
-    if _composer is not None:
-        return _composer
-
-    config = _get_config()
-
-    # Get weights from config
-    if config is not None:
-        w_compile = config.reward.weights.compile if getattr(config.reward.weights, "compile", None) is not None else 0.10
-        w_aesthetic = getattr(config.reward.weights, "hpsv3", None)
-        if w_aesthetic is None:
-            w_aesthetic = getattr(config.reward.weights, "aesthetic", None)
-        w_pairwise = getattr(config.reward.weights, "pairwise", None)
-    else:
-        # Defaults matching base.yaml
-        w_compile = 0.10
-        w_aesthetic = 0.30
-        w_pairwise = 0.60
-
-    # Create components
-    compile_component = CompileRewardComponent(weight=float(w_compile))
-
-    # Aesthetic scorer — lazy, fail-closed (skip if null or <= 0)
-    aesthetic_component = None
-    if w_aesthetic is not None and float(w_aesthetic) > 0:
-        try:
-            from .aesthetic import create_aesthetic_scorer
-            scorer = create_aesthetic_scorer(config)
-            aesthetic_component = AestheticRewardComponent(weight=float(w_aesthetic), scorer=scorer)
-        except Exception as e:
-            print(f"[WARN] Aesthetic scorer unavailable: {e}. Aesthetic reward will be 0.")
-
-    # Pairwise judge — lazy, mode-aware (skip if null or <= 0)
-    pairwise_component = None
-    if w_pairwise is not None and float(w_pairwise) > 0:
-        try:
-            from paint_rl.judges.providers import create_judge_provider
-            judge = create_judge_provider(config)
-            pairwise_component = PairwiseRewardComponent(weight=float(w_pairwise), judge_provider=judge)
-        except Exception as e:
-            print(f"[WARN] Judge provider unavailable: {e}. Pairwise reward will be 0.")
-
-    components = [compile_component]
-    if aesthetic_component:
-        components.append(aesthetic_component)
-    if pairwise_component:
-        components.append(pairwise_component)
-
-    _composer = RewardComposer(components=components)
+    if _composer is None:
+        _composer = make_training_composer(_get_config())
     return _composer
 
 
@@ -111,7 +85,6 @@ def get_rewards(prompt: str, code: str, reference_path: str, seed: int) -> dict:
         dict with keys: total, compile, hps, pair, len, error_class, img_path,
         judge_status, components (list of per-component details), reward_version.
     """
-    run_id = f"job_{uuid.uuid4().hex[:8]}"
     start_t = time.time()
 
     # 1. Render the code
@@ -120,10 +93,10 @@ def get_rewards(prompt: str, code: str, reference_path: str, seed: int) -> dict:
         return {
             "total": 0.0, "compile": 0.0, "hps": 0.0, "pair": 0.0,
             "len": len(code), "error_class": "RENDERER_UNAVAILABLE",
-            "img_path": None, "judge_status": "none", "reward_version": "2.0"
+            "img_path": None, "judge_status": "none", "reward_version": "3.0"
         }
 
-    render_result = renderer.render(code, seed=seed, prompt=prompt)
+    render_result = renderer.render(code, seed=seed, prompt=prompt, strict=True)
 
     # 2. Get composer and compute rewards
     composer = _get_composer()
@@ -132,6 +105,7 @@ def get_rewards(prompt: str, code: str, reference_path: str, seed: int) -> dict:
         image_path=render_result.get("image_path"),
         prompt=prompt,
         reference_path=reference_path,
+        code=code,
     )
 
     # 3. Build backward-compatible output dict
@@ -146,7 +120,7 @@ def get_rewards(prompt: str, code: str, reference_path: str, seed: int) -> dict:
         "error_class": bundle.get("error_class"),
         "img_path": render_result.get("image_path"),
         "judge_status": component_map.get("pairwise", RewardResult(0, 0, 0, "pairwise", 0, metadata={"judge_status": "none"})).metadata.get("judge_status", "none"),
-        "reward_version": "2.0",
+        "reward_version": "3.0",
         "latency_ms": (time.time() - start_t) * 1000,
         "components": [
             {

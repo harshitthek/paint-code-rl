@@ -70,7 +70,8 @@ app.post('/render', async (req, res) => {
         const runId = 'render_' + Date.now() + '_' + Math.floor(Math.random()*1000);
         const start = Date.now();
         
-        const result = await renderCode(code, seed, runId);
+        const result = await renderCode(code, seed, runId, { strict: req.body.strict === true });
+        result.strict = req.body.strict === true;
         result.render_ms = Date.now() - start;
         
         res.json(result);
@@ -118,7 +119,7 @@ app.post('/render_batch', async (req, res) => {
         const results = await mapConcurrent(items, CONCURRENT_WORKERS, async (item, idx) => {
             const runId = 'batch_' + Date.now() + '_' + (++batchSeq) + '_' + idx;
             const start = Date.now();
-            const opts = return_base64 ? { return_base64: true } : {};
+            const opts = { return_base64: return_base64 === true, strict: req.body.strict === true };
             try {
                 const result = await renderCode(item.code || '', item.seed, runId, opts);
                 result.render_ms = Date.now() - start;
@@ -135,7 +136,7 @@ app.post('/render_batch', async (req, res) => {
                 };
             }
         });
-        res.json({ success: true, results });
+        res.json({ success: true, strict: req.body.strict === true, results });
     } finally {
         inflight -= items.length;
         if ((jobsProcessed >= RESTART_AFTER || isRecycleRequired()) && inflight === 0 && !recyclePromise) {
@@ -155,7 +156,7 @@ app.post('/render_batch', async (req, res) => {
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, '0.0.0.0', async () => {
+app.listen(PORT, process.env.RENDERER_HOST || '0.0.0.0', async () => {
     console.log(`Renderer server listening on port ${PORT}`);
     try {
         require('./print_hashes.js');
