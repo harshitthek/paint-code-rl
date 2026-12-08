@@ -92,7 +92,7 @@ def phase_policy_feasibility():
         model_id = "Qwen/Qwen2.5-Coder-1.5B-Instruct"
         t0 = time.time()
         tokenizer = AutoTokenizer.from_pretrained(model_id)
-        model = AutoModelForCausalLM.from_pretrained(model_id, device_map="cuda:0", torch_dtype=torch.bfloat16)
+        model = AutoModelForCausalLM.from_pretrained(model_id, device_map="cuda:0", torch_dtype=(torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16))
         t1 = time.time()
         
         inputs = tokenizer("function add(a, b) {", return_tensors="pt").to("cuda:0")
@@ -131,7 +131,7 @@ def phase_vlm_feasibility():
         model_id = "Qwen/Qwen2.5-VL-7B-Instruct" 
         t0 = time.time()
         processor = AutoProcessor.from_pretrained(model_id)
-        model = AutoModelForVision2Seq.from_pretrained(model_id, device_map="cuda:1", torch_dtype=torch.bfloat16)
+        model = AutoModelForVision2Seq.from_pretrained(model_id, device_map="cuda:1", torch_dtype=(torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16))
         peak_vram = torch.cuda.max_memory_allocated(1) / 1e9
         
         record_phase("VLM_Feasibility", "PASS", {"model": model_id, "peak_vram_cuda1_gb": peak_vram})
@@ -210,7 +210,7 @@ def phase_grpo(group_size=2):
             logging_steps=1
         )
         
-        model = AutoModelForCausalLM.from_pretrained(model_id, device_map="cuda:0", torch_dtype=torch.bfloat16)
+        model = AutoModelForCausalLM.from_pretrained(model_id, device_map="cuda:0", torch_dtype=(torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16))
         
         trainer = GRPOTrainer(
             model=model,
@@ -233,7 +233,7 @@ def phase_checkpoint_reload():
         import torch
         from transformers import AutoModelForCausalLM
         chk_dir = os.path.join(ARTIFACTS_DIR, "grpo_g2")
-        model = AutoModelForCausalLM.from_pretrained(chk_dir, device_map="cuda:0", torch_dtype=torch.bfloat16)
+        model = AutoModelForCausalLM.from_pretrained(chk_dir, device_map="cuda:0", torch_dtype=(torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16))
         record_phase("Checkpoint_Reload", "PASS", {"status": "Reloaded successfully"})
         del model
         torch.cuda.empty_cache()

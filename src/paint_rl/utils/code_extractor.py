@@ -118,3 +118,15 @@ def robust_extract_js_code(raw_text: str) -> str:
         return _sanitize_trailing_truncation(code)
         
     return _sanitize_trailing_truncation(text.strip())
+
+def extract_training_code(completion) -> str:
+    """Unwrap a response for strict execution, preserving syntax and truncation."""
+    if isinstance(completion, list):
+        completion = completion[-1].get("content") if completion and isinstance(completion[-1], dict) else None
+    if not isinstance(completion, str):
+        return ""
+    text = completion.strip()
+    if not text.startswith("```"):
+        return text
+    match = re.fullmatch(r"```(?:javascript|js)?[^\S\n]*\n(.*?)\n?\s*```", text, re.I | re.S)
+    return match.group(1).strip() if match else ""

@@ -59,7 +59,7 @@ class _AestheticMLP(nn.Module):
 class CLIPAestheticScorer(AestheticScorer):
     """CLIP ViT-L/14 multimodal scorer. Computes both prompt alignment and visual aesthetic."""
 
-    def __init__(self, device="auto"):
+    def __init__(self, device="auto", model_id=None):
         try:
             from transformers import CLIPModel, CLIPProcessor
         except ImportError:
@@ -78,9 +78,12 @@ class CLIPAestheticScorer(AestheticScorer):
         else:
             self._device = torch.device(device)
 
-        self._model = CLIPModel.from_pretrained("openai/clip-vit-large-patch14").to(self._device)
+        if model_id is None:
+            from paint_rl.config.core import ACTIVE_CONFIG
+            model_id = ACTIVE_CONFIG.aesthetic.model
+        self._model = CLIPModel.from_pretrained(model_id).to(self._device)
         self._model.eval()
-        self._processor = CLIPProcessor.from_pretrained("openai/clip-vit-large-patch14")
+        self._processor = CLIPProcessor.from_pretrained(model_id)
         self._mlp = None
 
     def _get_image_features(self, image_path: str) -> torch.Tensor:
@@ -116,6 +119,8 @@ class CLIPAestheticScorer(AestheticScorer):
                     # Scale to roughly [0, 1]
                     aesthetic_score = float((similarities[0] - similarities[1] + 1.0) / 2.0)
 
+            if not math.isfinite(aesthetic_score):
+                raise ValueError("Nonfinite CLIP aesthetic score")
             return max(0.0, min(1.0, float(aesthetic_score)))
         except Exception as e:
             raise RuntimeError(f"CLIP aesthetic scoring failed: {e}")
@@ -123,7 +128,7 @@ class CLIPAestheticScorer(AestheticScorer):
     def score_prompt_alignment(self, image_path: str, prompt: str) -> float:
         """Compute cosine similarity between rendered image and the specific art prompt."""
         if not prompt or not prompt.strip():
-            return 0.5
+            raise ValueError("Prompt alignment requires a nonempty prompt")
 
         try:
             image_features = self._get_image_features(image_path)
@@ -150,6 +155,8 @@ class CLIPAestheticScorer(AestheticScorer):
                 differential = sim_prompt - sim_negative
                 # differential usually sits around 0.05 for good matches, <= 0 for blank
                 calibrated = (differential + 0.05) / 0.20
+                if not math.isfinite(calibrated):
+                    raise ValueError("Nonfinite CLIP prompt alignment")
                 score = max(0.0, min(1.0, float(calibrated)))
 
             return score

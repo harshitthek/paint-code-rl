@@ -25,7 +25,7 @@ except Exception:
 # inside their respective methods to prevent 40s module import overhead on Windows/macOS.
 
 from paint_rl.config.prompts import SYSTEM_PROMPT
-from paint_rl.utils.code_extractor import robust_extract_js_code
+from paint_rl.utils.code_extractor import extract_training_code
 
 
 def get_compute_device():
@@ -126,7 +126,7 @@ class PaintGRPOTrainer:
     def _get_dtype(self):
         """Get appropriate dtype for the device."""
         if self.device.type == "cuda":
-            if torch.cuda.is_bf16_supported():
+            if torch.cuda.is_bf16_supported(including_emulation=False):
                 return torch.bfloat16
             return torch.float16
         return torch.float32
@@ -171,15 +171,16 @@ class PaintGRPOTrainer:
 
         model_id = self._resolve_model_id()
         dtype = self._get_dtype()
+        revision = self.config.model.revision if self.config and model_id == self.config.model.id else "main"
         
         print(f"[PaintGRPOTrainer] Loading model: {model_id}")
         print(f"[PaintGRPOTrainer] Device: {self.device} | Dtype: {dtype}")
         
-        self.tokenizer = AutoTokenizer.from_pretrained(model_id, padding_side="left")
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id, padding_side="left", revision=revision)
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
         
-        model_config = AutoConfig.from_pretrained(model_id)
+        model_config = AutoConfig.from_pretrained(model_id, revision=revision)
         model_config.sliding_window = None
         model_config.use_sliding_window = False
         
@@ -191,7 +192,7 @@ class PaintGRPOTrainer:
             model_kwargs["attn_implementation"] = "sdpa"
         
         self.model = AutoModelForCausalLM.from_pretrained(
-            model_id,
+            model_id, revision=revision,
             **model_kwargs
         ).to(self.device)
         
@@ -204,123 +205,48 @@ class PaintGRPOTrainer:
         return self.model, self.tokenizer
 
     def build_reward_functions(self):
-        """Build multi-tier reward functions for GRPO training."""
-        from paint_rl.rewards.aesthetic import calculate_visual_richness, calculate_brush_utilization, CLIPAestheticScorer
+        """Score exactly what the model emitted after removing its code fence."""
+        from paint_rl.config.core import ACTIVE_CONFIG
+        from paint_rl.rewards.api import make_training_composer
+        from paint_rl.rewards.validation import validate_reward_bundle
 
-        # Lazy initialize CLIP multimodal prompt alignment scorer
-        clip_scorer = None
-        try:
-            clip_device = "cpu"
-            if torch.cuda.is_available():
-                local_rank = int(os.environ.get("LOCAL_RANK", 0))
-                world_size = int(os.environ.get("WORLD_SIZE", 1))
-                if world_size > 1:
-                    clip_device = f"cuda:{local_rank}"
-                elif torch.cuda.device_count() > 1:
-                    clip_device = "cuda:1"
-                else:
-                    clip_device = "cuda:0"
-            elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-                clip_device = "mps"
-            clip_scorer = CLIPAestheticScorer(device=clip_device)
-            print(f"[PaintGRPOTrainer] Activated CLIP Semantic Alignment Scorer on {clip_device}")
-        except Exception as ce:
-            print(f"[PaintGRPOTrainer] CLIP Semantic Scorer optional fallback ({ce})")
+        if self.renderer is None:
+            raise RuntimeError("Visual training requires the renderer")
+        config = self.config or ACTIVE_CONFIG
+        composer = make_training_composer(config)
 
-        def structural_syntax_reward(prompts, completions, **kwargs):
-            rewards = []
-            for completion in completions:
-                code = robust_extract_js_code(completion)
-                brush_meta = calculate_brush_utilization(code)
-                
-                if brush_meta.get("has_cheat"):
-                    rewards.append(0.0)
-                    continue
-                
-                score = 0.0
-                if "setup" in code and "createCanvas" in code and "WEBGL" in code:
-                    score += 0.40
-                elif "setup" in code and "createCanvas" in code:
-                    score += 0.25
-                elif "function" in code:
-                    score += 0.10
-                
-                score += 0.60 * brush_meta.get("brush_score", 0.0)
-                rewards.append(round(min(1.0, score), 3))
-            return rewards
+        def visual_reward(prompts, completions, **kwargs):
+            items = []
+            for prompt, completion in zip(prompts, completions, strict=True):
+                if isinstance(prompt, list):
+                    prompt = next(m["content"] for m in reversed(prompt) if m["role"] == "user")
+                prompt = prompt.removeprefix("Create generative art in p5.js: ").strip()
+                items.append({"prompt": prompt, "code": extract_training_code(completion),
+                              "seed": config.run.seed})
+            results = self.renderer.render_batch(items, strict=True)
+            scores = []
+            for item, result in zip(items, results, strict=True):
+                error = result.get("error_classification")
+                if error in {"BROWSER_ERROR", "RENDERER_UNAVAILABLE", "BATCH_HTTP_ERROR",
+                             "BATCH_RENDER_ERROR", "RENDERER_OVERLOAD", "BATCH_ERROR",
+                             "RENDERER_HTTP_ERROR", "RENDERER_PROTOCOL_ERROR"}:
+                    raise RuntimeError(f"Visual training interrupted: {error}")
+                bundle = validate_reward_bundle(composer.compute(
+                    render_result=result, image_path=result.get("image_path"),
+                    prompt=item["prompt"], code=item["code"]))
+                for component in bundle["components"]:
+                    if (component.error_state or "").startswith(("PROMPT_ALIGN_ERROR", "AESTHETIC_ERROR")):
+                        raise RuntimeError(component.error_state)
+                scores.append(bundle["total"])
+                writer = getattr(self, "_active_dashboard_writer", None)
+                if writer and result.get("image_path") and int(os.environ.get("LOCAL_RANK", 0)) == 0:
+                    writer.add_sample(prompt=item["prompt"], code=item["code"],
+                                      image_path=result["image_path"], reward=bundle["total"],
+                                      scorecard=composer.generate_scorecard(bundle),
+                                      step=getattr(self, "_current_step", 0))
+            return scores
 
-        def render_and_visual_richness_reward(prompts, completions, **kwargs):
-            if not self.renderer:
-                return [0.5 for _ in completions]
-            
-            batch_items = []
-            for i, completion in enumerate(completions):
-                code = robust_extract_js_code(completion)
-                prompt_str = ""
-                if i < len(prompts):
-                    p = prompts[i]
-                    if isinstance(p, list) and len(p) > 1 and isinstance(p[1], dict):
-                        prompt_str = p[1].get("content", "")
-                    else:
-                        prompt_str = str(p)
-                batch_items.append({"code": code, "seed": 42, "prompt": prompt_str})
-            
-            try:
-                batch_results = self.renderer.render_batch(batch_items, return_base64=False)
-            except Exception:
-                batch_results = [{"success": False} for _ in completions]
-            
-            rewards = []
-            for i, res in enumerate(batch_results):
-                try:
-                    if res.get("success") and res.get("image_path"):
-                        richness_meta = calculate_visual_richness(res["image_path"])
-                        p_txt = batch_items[i].get("prompt", "") if i < len(batch_items) else ""
-                        c_txt = batch_items[i].get("code", "") if i < len(batch_items) else ""
-
-                        if richness_meta.get("is_blank"):
-                            r = 0.05
-                            scorecard = richness_meta.get("critique", "[CRITIQUE] Canvas is empty")
-                        else:
-                            richness_score = richness_meta.get("richness_score", 0.0)
-                            
-                            # Semantic CLIP Image-Text Alignment
-                            clip_sim = None
-                            if clip_scorer is not None:
-                                try:
-                                    clean_p = p_txt.replace("Create generative art in p5.js:", "").strip()
-                                    clip_sim = clip_scorer.score_prompt_alignment(res["image_path"], clean_p)
-                                except Exception:
-                                    clip_sim = None
-
-                            if clip_sim is not None:
-                                r = round(min(1.0, 0.15 + 0.45 * richness_score + 0.40 * clip_sim), 3)
-                                scorecard = f"{richness_meta.get('critique', '')} | [CLIP Match: {clip_sim:.2f}]"
-                            else:
-                                r = round(min(1.0, 0.35 + 0.65 * richness_score), 3)
-                                scorecard = richness_meta.get("critique", "")
-
-                            # Barcode / 1D striping penalty
-                            if richness_meta.get("barcode_detected"):
-                                r = round(max(0.05, r * 0.15), 3)
-
-                        rewards.append(r)
-                        if getattr(self, "_active_dashboard_writer", None) and int(os.environ.get("LOCAL_RANK", 0)) == 0:
-                            self._active_dashboard_writer.add_sample(
-                                prompt=p_txt,
-                                code=c_txt,
-                                image_path=res.get("image_path"),
-                                scorecard=scorecard,
-                                reward=r,
-                                step=getattr(self, "_current_step", 0)
-                            )
-                    else:
-                        rewards.append(0.0)
-                except Exception:
-                    rewards.append(0.0)
-            return rewards
-
-        return [structural_syntax_reward, render_and_visual_richness_reward]
+        return [visual_reward]
 
     def load_dataset(self, split="train"):
         """Load prompts from versioned dataset files formatted as conversational ChatML messages."""
@@ -385,7 +311,7 @@ class PaintGRPOTrainer:
         elif self.device.type == "cuda":
             torch.cuda.empty_cache()
 
-    def train(self, max_steps=None, checkpoint_dir=None, dataset=None):
+    def train(self, max_steps=None, checkpoint_dir=None, dataset=None, callbacks=None, experiment_state=None):
         """Run actual GRPO training loop."""
         if not self.model or not self.tokenizer:
             self.load_model()
@@ -394,7 +320,7 @@ class PaintGRPOTrainer:
             dataset = self.load_dataset()
         reward_funcs = self.build_reward_functions()
         
-        from peft import LoraConfig
+        from peft import LoraConfig, PeftModel
         from trl import GRPOTrainer, GRPOConfig
 
         peft_config = LoraConfig(
@@ -449,8 +375,8 @@ class PaintGRPOTrainer:
         elif self.device.type == "cuda":
             grpo_kwargs["gradient_checkpointing"] = True
             grpo_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
-            grpo_kwargs["fp16"] = not torch.cuda.is_bf16_supported()
-            grpo_kwargs["bf16"] = torch.cuda.is_bf16_supported()
+            grpo_kwargs["fp16"] = not torch.cuda.is_bf16_supported(including_emulation=False)
+            grpo_kwargs["bf16"] = torch.cuda.is_bf16_supported(including_emulation=False)
             grpo_kwargs["ddp_find_unused_parameters"] = False
         else:
             grpo_kwargs["gradient_checkpointing"] = False
@@ -458,15 +384,24 @@ class PaintGRPOTrainer:
             grpo_kwargs["bf16"] = False
             grpo_kwargs["use_cpu"] = True
         
+        if callbacks:
+            grpo_kwargs["temperature"] = self.compute_temperature(0)
+            grpo_kwargs["save_strategy"] = "no"
         training_args = GRPOConfig(**grpo_kwargs)
-        
+        # A single-process Kaggle run reserves the second device for the image scorer.
+        # TrainingArguments otherwise enables single-process DataParallel on both cards.
+        if self.device.type == "cuda" and int(os.environ.get("WORLD_SIZE", "1")) == 1:
+            _ = training_args.device
+            training_args._n_gpu = 1
+
         self.trainer = GRPOTrainer(
             model=self.model,
             reward_funcs=reward_funcs,
+            callbacks=callbacks,
             args=training_args,
             train_dataset=dataset,
             processing_class=self.tokenizer,
-            peft_config=peft_config,
+            peft_config=None if isinstance(self.model, PeftModel) else peft_config,
         )
         
         train_result = self.trainer.train()
@@ -483,15 +418,27 @@ class PaintGRPOTrainer:
             self.trainer.save_model(final_dir)
             print(f"[PaintGRPOTrainer] [OK] Model saved to {final_dir}")
             
-            try:
-                from paint_rl.trainer.checkpoint_validator import CheckpointValidator
-                safetensors_path = os.path.join(final_dir, "adapter_model.safetensors")
-                if os.path.exists(safetensors_path):
-                    CheckpointValidator.validate_safetensors(safetensors_path)
-                    print(f"[PaintGRPOTrainer] [OK] Checkpoint validated: {safetensors_path}")
-            except Exception as e:
-                print(f"[PaintGRPOTrainer] [WARN] Checkpoint validation failed: {e}")
-        
+            from hashlib import sha256
+            from pathlib import Path
+            from uuid import uuid4
+            from paint_rl.config.core import CONFIG_HASH
+            from paint_rl.trainer.checkpoint_validator import CheckpointValidator
+
+            weights = Path(final_dir) / "adapter_model.safetensors"
+            CheckpointValidator.validate_safetensors(weights)
+            state = {
+                "run_id": uuid4().hex,
+                "config_hash": CONFIG_HASH,
+                "base": self._resolve_model_id(),
+                "base_revision": getattr(self.model.config, "_commit_hash", None),
+                **(experiment_state or {}),
+                "steps": self.trainer.state.global_step,
+                "adapter_sha256": sha256(weights.read_bytes()).hexdigest(),
+            }
+            state_path = Path(final_dir) / "experiment_state.json"
+            state_path.write_text(json.dumps(state, indent=2), encoding="utf8")
+            CheckpointValidator.validate_experiment_state(state_path)
+
         self._clear_memory()
         return train_result
 
@@ -513,210 +460,76 @@ class PaintGRPOTrainer:
         import math
         return t_min + (t_max - t_min) * math.exp(-step / tau)
 
-    def train_cyclic(self, steps_per_cycle=25, max_steps=None, 
-                     checkpoint_dir=None, unattended=False,
-                     enable_dashboard=False, dashboard_path=None):
-        """Interactive continuous cyclic training loop."""
-        output_dir = checkpoint_dir or os.path.join(
-            self._repo_root, "artifacts", "checkpoints", "cyclic_run"
-        )
-        os.makedirs(output_dir, exist_ok=True)
-        
-        if not self.model or not self.tokenizer:
-            self.load_model()
-        
-        dataset = self.load_dataset("train")
-        reward_funcs = self.build_reward_functions()
-        
-        from peft import LoraConfig
-        from trl import GRPOTrainer, GRPOConfig
+    def train_cyclic(self, steps_per_cycle=25, max_steps=None, checkpoint_dir=None,
+                     unattended=False, enable_dashboard=False, dashboard_path=None):
+        """Pause for inspection between cycles while retaining a single optimizer and scheduler."""
+        from transformers import TrainerCallback
+        from paint_rl.telemetry.dashboard import DashboardWriter
 
-        peft_config = LoraConfig(
-            r=8,
-            lora_alpha=16,
-            target_modules=["q_proj", "v_proj"],
-            lora_dropout=0.05,
-            bias="none",
-            task_type="CAUSAL_LM",
-        )
-        
-        batch_size, num_gens = self._get_safe_batch_params()
-        max_new_tokens = self._get_max_new_tokens()
-        
-        # Dashboard setup
-        dashboard_writer = None
-        if enable_dashboard:
-            try:
-                from paint_rl.telemetry.dashboard import DashboardWriter
-                dash_file = dashboard_path or os.path.join(self._repo_root, "artifacts", "dashboard.html")
-                dashboard_writer = DashboardWriter(dash_file)
-                print(f"[Dashboard] Initialized: {dash_file}")
-            except Exception as e:
-                print(f"[Dashboard] Warning: Could not initialize dashboard: {e}")
-        
-        total_steps_done = 0
-        cycle_num = 0
-        cycles_to_run = 1
-        all_metrics = []
-        
-        lr = getattr(self.config.training, "learning_rate", 5e-6) if (self.config and hasattr(self.config, "training") and self.config.training) else 5e-6
-        print("\n[PaintGRPOTrainer] Cyclic Training Started")
-        print(f"  Steps/cycle: {steps_per_cycle} | Batch: {batch_size} | Group: {num_gens}")
-        print(f"  Max tokens: {max_new_tokens} | Device: {self.device} | LR: {lr}")
-        print(f"  Mode: {'Unattended' if unattended else 'Interactive'}")
-        self._active_dashboard_writer = dashboard_writer
-        
-        while True:
-            cycle_num += 1
-            
-            if max_steps and total_steps_done >= max_steps:
-                print(f"\n[PaintGRPOTrainer] Reached max_steps={max_steps}. Stopping.")
-                break
-            
-            cycle_steps = steps_per_cycle
-            if max_steps:
-                cycle_steps = min(cycle_steps, max_steps - total_steps_done)
-            
-            current_temp = self.compute_temperature(total_steps_done)
-            print("=" * 60)
-            print(f"  CYCLE {cycle_num}: Steps {total_steps_done + 1} -> {total_steps_done + cycle_steps}")
-            print(f"  Target Temperature: {current_temp:.3f} | LR: {lr}")
-            print("=" * 60)
-            
-            self._clear_memory()
-            prompt_batch_size = num_gens
-            grad_accum = max(1, batch_size // num_gens)
-            
-            grpo_kwargs = {
-                "output_dir": output_dir,
-                "learning_rate": lr,
-                "per_device_train_batch_size": prompt_batch_size,
-                "gradient_accumulation_steps": grad_accum,
-                "num_generations": num_gens,
-                "max_completion_length": max_new_tokens,
-                "max_steps": cycle_steps,
-                "logging_steps": 1,
-                "save_strategy": "no",
-                "report_to": "none",
-                "temperature": current_temp,
-                "lr_scheduler_type": "constant",
-            }
-            
-            if self.device.type == "mps":
-                grpo_kwargs["gradient_checkpointing"] = True
-                grpo_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
-                grpo_kwargs["fp16"] = False
-                grpo_kwargs["bf16"] = False
-            elif self.device.type == "cuda":
-                grpo_kwargs["gradient_checkpointing"] = True
-                grpo_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
-                grpo_kwargs["fp16"] = not torch.cuda.is_bf16_supported()
-                grpo_kwargs["bf16"] = torch.cuda.is_bf16_supported()
-                grpo_kwargs["ddp_find_unused_parameters"] = False
-            else:
-                grpo_kwargs["gradient_checkpointing"] = False
-                grpo_kwargs["fp16"] = False
-                grpo_kwargs["bf16"] = False
-                grpo_kwargs["use_cpu"] = True
-            
-            training_args = GRPOConfig(**grpo_kwargs)
-            
-            self.trainer = GRPOTrainer(
-                model=self.model,
-                reward_funcs=reward_funcs,
-                args=training_args,
-                train_dataset=dataset,
-                processing_class=self.tokenizer,
-                peft_config=peft_config if cycle_num == 1 else None,
-            )
-            
-            self._current_step = total_steps_done
-            train_output = self.trainer.train()
-            total_steps_done += cycle_steps
-            if hasattr(self.trainer, "model") and self.trainer.model is not None:
-                self.model = self.trainer.model
-            
-            is_main_process = True
-            if hasattr(self.trainer, "accelerator"):
-                is_main_process = self.trainer.accelerator.is_main_process
-            elif "LOCAL_RANK" in os.environ:
-                is_main_process = int(os.environ["LOCAL_RANK"]) == 0
+        if steps_per_cycle <= 0 or (max_steps is not None and max_steps <= 0):
+            raise ValueError("Step limits must be positive")
+        owner = self
+        metrics = []
+        writer = None
+        if enable_dashboard and int(os.environ.get("RANK", "0")) == 0:
+            writer = DashboardWriter(dashboard_path or os.path.join(self._repo_root, "artifacts", "dashboard.html"))
+        self._active_dashboard_writer = writer
+        self._current_step = 0
 
-            # Extract real RL training metrics from log history
-            log_hist = self.trainer.state.log_history if hasattr(self.trainer, "state") and self.trainer.state else []
-            rewards_list = [entry["reward"] for entry in log_hist if "reward" in entry]
-            grad_norms = [entry["grad_norm"] for entry in log_hist if "grad_norm" in entry]
-            entropies = [entry["entropy"] for entry in log_hist if "entropy" in entry]
-            
-            mean_reward = float(sum(rewards_list) / len(rewards_list)) if rewards_list else 0.0
-            mean_grad_norm = float(sum(grad_norms) / len(grad_norms)) if grad_norms else 0.0
-            mean_entropy = float(sum(entropies) / len(entropies)) if entropies else 0.0
-            cycle_loss = getattr(train_output, 'training_loss', 0.0)
-            
-            cycle_metric = {
-                "cycle": cycle_num,
-                "steps_done": total_steps_done,
-                "loss": float(cycle_loss) if cycle_loss else 0.0,
-                "reward": round(mean_reward, 4),
-                "grad_norm": round(mean_grad_norm, 4),
-                "entropy": round(mean_entropy, 4),
-                "temperature": float(current_temp),
-            }
-            all_metrics.append(cycle_metric)
-            
-            if is_main_process:
-                print(f"\n  [Cycle {cycle_num} Summary] Steps: {total_steps_done} | Mean Reward: {mean_reward:.3f} | Grad Norm: {mean_grad_norm:.4f} | Temp: {current_temp:.3f}")
-            
-            if dashboard_writer and is_main_process:
-                dashboard_writer.update(all_metrics)
-            
-            cycles_to_run -= 1
-            if cycles_to_run > 0:
-                continue
-            
-            if unattended or not is_main_process:
-                if max_steps and total_steps_done >= max_steps:
-                    break
-                cycles_to_run = 1
-                continue
-            
-            try:
-                user_input = input(
-                    f"\n  Continue training? [y (1 cycle) / n (save & quit) / <number> (N cycles)]: "
-                ).strip().lower()
-            except (EOFError, KeyboardInterrupt):
-                user_input = "n"
-            
-            if user_input in ("n", "no", "q", "quit", "exit"):
-                print("\n[PaintGRPOTrainer] Saving checkpoint and exiting...")
-                break
-            elif user_input.isdigit() and int(user_input) > 0:
-                cycles_to_run = int(user_input)
-                print(f"[PaintGRPOTrainer] Running next {cycles_to_run} cycles autonomously.")
-            else:
-                cycles_to_run = 1
-        
-        final_dir = os.path.join(output_dir, "final_adapter")
-        if is_main_process:
-            os.makedirs(final_dir, exist_ok=True)
-            if self.trainer:
-                self.trainer.save_model(final_dir)
-                print(f"[PaintGRPOTrainer] [OK] Final checkpoint saved to {final_dir}")
-            
-            from paint_rl.trainer.checkpoint_validator import CheckpointValidator
-            safetensors_path = os.path.join(final_dir, "adapter_model.safetensors")
-            if os.path.exists(safetensors_path):
-                try:
-                    CheckpointValidator.validate_safetensors(safetensors_path)
-                    print(f"[PaintGRPOTrainer] [OK] Checkpoint validated: {safetensors_path}")
-                except Exception as e:
-                    print(f"[PaintGRPOTrainer] [WARN] Checkpoint validation failed: {e}")
-        
-        self._clear_memory()
-        
-        return {
-            "total_steps": total_steps_done,
-            "total_cycles": cycle_num,
-            "metrics": all_metrics,
-            "final_loss": all_metrics[-1]["loss"] if all_metrics else None,
-        }
+        class CycleCallback(TrainerCallback):
+            remaining = 1
+
+            def __init__(self):
+                self.logs = []
+
+            def on_step_begin(self, args, state, control, **kwargs):
+                owner._current_step = state.global_step
+
+            def on_log(self, args, state, control, logs=None, **kwargs):
+                if not logs or "loss" not in logs:
+                    return
+                self.logs.append(logs)
+                step = state.global_step
+                if step % steps_per_cycle and step != state.max_steps:
+                    return
+                def mean(key):
+                    values = [row[key] for row in self.logs if key in row]
+                    return sum(values) / len(values) if values else 0.0
+
+                metric = {"cycle": len(metrics) + 1, "steps_done": step, "loss": mean("loss"),
+                          "reward": mean("reward"), "grad_norm": mean("grad_norm"),
+                          "entropy": mean("entropy"), "temperature": owner.trainer.generation_config.temperature}
+                metrics.append(metric)
+                self.logs.clear()
+                if writer:
+                    writer.update(metrics)
+                if state.is_world_process_zero:
+                    print(f"Cycle {len(metrics)}: step {step}, mean reward {metric['reward']:.3f}")
+                owner.trainer.generation_config.temperature = owner.compute_temperature(step)
+                if unattended or step >= state.max_steps:
+                    return
+                self.remaining -= 1
+                if self.remaining:
+                    return
+                proceed = 1
+                if state.is_world_process_zero:
+                    try:
+                        answer = input("Continue [y / n / cycle count]? ").strip().lower()
+                    except (EOFError, KeyboardInterrupt):
+                        answer = "n"
+                    if answer in {"n", "no", "quit", "q", "exit"}:
+                        proceed = 0
+                    elif answer.isdigit():
+                        proceed = max(1, int(answer))
+                if torch.distributed.is_initialized():
+                    choice = [proceed]
+                    torch.distributed.broadcast_object_list(choice, src=0)
+                    proceed = choice[0]
+                self.remaining = proceed
+                if not proceed:
+                    control.should_training_stop = True
+
+        result = self.train(max_steps=max_steps or sys.maxsize, checkpoint_dir=checkpoint_dir,
+                            callbacks=[CycleCallback()])
+        return {"total_steps": self.trainer.state.global_step, "total_cycles": len(metrics),
+                "metrics": metrics, "final_loss": result.training_loss}

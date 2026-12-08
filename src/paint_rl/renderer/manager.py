@@ -148,19 +148,30 @@ class RendererService:
         print("[WARN] Renderer service did not become healthy within timeout.")
         return False
 
-    def render(self, code: str, seed: int = 42, prompt: str = "") -> dict:
+    @staticmethod
+    def _decode(response, strict):
+        response.raise_for_status()
+        data = response.json()
+        if strict and data.get("strict") is not True:
+            return {"success": False, "error_classification": "RENDERER_PROTOCOL_ERROR",
+                    "runtime_error": "Restart the renderer with strict rendering support"}
+        return data
+
+    def render(self, code: str, seed: int = 42, prompt: str = "", *, strict: bool = False) -> dict:
         """Render generative p5.js/p5.brush code and capture canvas PNG."""
+        if strict and (not isinstance(code, str) or not code.strip()):
+            return {"success": False, "error_classification": "PARSE_ERROR",
+                    "runtime_error": "Missing or incomplete sketch"}
         self.ensure_started()
         try:
             resp = self._session.post(
                 f"{self.base_url}/render",
-                json={"code": code, "seed": seed, "prompt": prompt},
+                json={"code": code, "seed": seed, "prompt": prompt, "strict": strict},
                 timeout=self.timeout
             )
             if resp.status_code == 429:
                 return {"success": False, "error_classification": "RENDERER_OVERLOAD", "runtime_error": "Backpressure applied"}
-            resp.raise_for_status()
-            return resp.json()
+            return self._decode(resp, strict)
         except requests.exceptions.ReadTimeout:
             return {"success": False, "error_classification": "TIMEOUT", "runtime_error": f"Renderer HTTP socket read timed out after {self.timeout}s"}
         except (requests.exceptions.ConnectionError, requests.exceptions.ConnectTimeout):
@@ -169,18 +180,17 @@ class RendererService:
                 try:
                     resp = self._session.post(
                         f"{self.base_url}/render",
-                        json={"code": code, "seed": seed, "prompt": prompt},
+                        json={"code": code, "seed": seed, "prompt": prompt, "strict": strict},
                         timeout=self.timeout
                     )
-                    resp.raise_for_status()
-                    return resp.json()
+                    return self._decode(resp, strict)
                 except Exception as e:
                     return {"success": False, "error_classification": "RENDERER_UNAVAILABLE", "runtime_error": str(e)}
             return {"success": False, "error_classification": "RENDERER_UNAVAILABLE", "runtime_error": "Cannot connect to renderer server"}
         except Exception as e:
             return {"success": False, "error_classification": "RENDERER_HTTP_ERROR", "runtime_error": str(e)}
 
-    def render_batch(self, items, return_base64=False):
+    def render_batch(self, items, return_base64=False, *, strict=False):
         """Render multiple code completions concurrently via the batch endpoint.
         
         Args:
@@ -194,13 +204,14 @@ class RendererService:
         try:
             resp = self._session.post(
                 f"{self.base_url}/render_batch",
-                json={"items": items, "return_base64": return_base64},
+                json={"items": items, "return_base64": return_base64, "strict": strict},
                 timeout=self.timeout * 2  # Batch may take longer
             )
             if resp.status_code == 429:
                 return [{"success": False, "error_classification": "RENDERER_OVERLOAD", "runtime_error": "Too many concurrent requests (HTTP 429)"} for _ in items]
-            resp.raise_for_status()
-            data = resp.json()
+            data = self._decode(resp, strict)
+            if data.get("error_classification") == "RENDERER_PROTOCOL_ERROR":
+                return [dict(data, batch_index=i) for i in range(len(items))]
             if data.get("success") and "results" in data:
                 return sorted(data["results"], key=lambda r: r.get("batch_index", 0))
             return [{"success": False, "error_classification": "BATCH_ERROR"} for _ in items]
@@ -209,7 +220,7 @@ class RendererService:
             try:
                 results = []
                 for idx, item in enumerate(items):
-                    r = self.render(item.get("code", ""), seed=item.get("seed", 42), prompt=item.get("prompt", ""))
+                    r = self.render(item.get("code", ""), seed=item.get("seed", 42), prompt=item.get("prompt", ""), strict=strict)
                     r["batch_index"] = idx
                     results.append(r)
                     if not r.get("success") and r.get("error_classification") == "RENDERER_UNAVAILABLE":

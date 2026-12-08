@@ -45,6 +45,18 @@ class TrainingConfig(BaseModel):
     learning_rate: float = 5e-6
     gradient_accumulation_steps: Optional[int] = 1
 
+class SupervisedConfig(BaseModel):
+    epochs: int = Field(gt=0)
+    learning_rate: float = Field(gt=0)
+    accumulation: int = Field(gt=0)
+    max_tokens: int = Field(gt=0)
+    lora_rank: int = Field(gt=0)
+    lora_alpha: int = Field(gt=0)
+    lora_targets: list[str]
+    max_grad_norm: float = Field(gt=0)
+    eval_seeds: list[int] = Field(min_length=1)
+
+
 class GenerationConfig(BaseModel):
     max_new_tokens: int
     temperature: float
@@ -71,6 +83,7 @@ class RewardWeights(BaseModel):
 
 class RewardConfig(BaseModel):
     weights: RewardWeights
+    min_coverage: float = Field(default=0.01, ge=0, le=1)
 
 class JudgeConfig(BaseModel):
     provider: str
@@ -92,6 +105,7 @@ class ProjectConfig(BaseModel):
     reward: RewardConfig
     judge: JudgeConfig
     storage: StorageConfig
+    supervised: Optional[SupervisedConfig] = None
     safety: SafetyConfig = SafetyConfig()
     aesthetic: AestheticConfig = AestheticConfig()
     device: DeviceConfig = DeviceConfig()
@@ -135,7 +149,7 @@ def detect_compute_device() -> dict:
         import torch
         if torch.cuda.is_available():
             device_info["type"] = "cuda"
-            device_info["precision"] = "float16"
+            device_info["precision"] = ("bfloat16" if torch.cuda.is_bf16_supported(including_emulation=False) else "float16")
         elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
             device_info["type"] = "mps"
             # Use float32 for MPS training stability (FP16 causes grad instabilities

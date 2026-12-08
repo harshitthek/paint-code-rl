@@ -2,6 +2,7 @@ const puppeteer = require('puppeteer');
 const path = require('path');
 const fs = require('fs');
 const vm = require('vm');
+const { strictSketch } = require('./strict');
 
 function balanceTokens(jsCode) {
     if (!jsCode || typeof jsCode !== 'string') return "";
@@ -346,118 +347,7 @@ async function initBrowser() {
     return browser;
 }
 
-async function renderCode(code, seed, runId, options = {}) {
-    while (recyclePromise) {
-        await recyclePromise;
-    }
-    activeRenders++;
-    let page = null;
-
-    // Security: sanitize runId to prevent directory traversal
-    const safeRunId = String(runId || 'render_' + Date.now()).replace(/[^a-zA-Z0-9_-]/g, '_');
-    const tmpFile = path.resolve(__dirname, `tmp_${safeRunId}.html`);
-    let error_classification = 'SUCCESS';
-    let runtime_error = null;
-    let console_logs = [];
-    
-    const timeouts = {
-        browser_startup: options.browser_startup_timeout_ms || 25000,
-        page_load: options.page_load_timeout_ms || 15000,
-        code_execution: options.code_execution_timeout_ms || 15000,
-        screenshot: options.screenshot_timeout_ms || 8000
-    };
-
-    try {
-        const b = await initBrowser();
-        page = await b.newPage();
-        page.setDefaultTimeout(timeouts.page_load);
-        await page.setViewport({ width: 800, height: 800, deviceScaleFactor: 1 });
-        
-        await page.setRequestInterception(true);
-        const rendererDir = path.resolve(__dirname);
-        const assetsDir = path.resolve(rendererDir, 'assets');
-        const allowedStaticAssets = new Set([
-            path.resolve(assetsDir, 'p5.min.js'),
-            path.resolve(assetsDir, 'p5.brush.min.js')
-        ]);
-
-        page.on('request', request => {
-            try {
-                const url = request.url();
-                if (url.startsWith('data:')) {
-                    request.continue();
-                } else if (url.startsWith('file://')) {
-                    try {
-                        let fileUrlPath = new URL(url).pathname;
-                        if (process.platform === 'win32' && fileUrlPath.startsWith('/')) {
-                            fileUrlPath = fileUrlPath.slice(1);
-                        }
-                        const resolvedFile = path.resolve(decodeURIComponent(fileUrlPath));
-                        const relFromRenderer = path.relative(rendererDir, resolvedFile);
-                        
-                        // Deny any path traversal or files outside renderer directory
-                        if (relFromRenderer.startsWith('..') || path.isAbsolute(relFromRenderer)) {
-                            request.abort('accessdenied');
-                            return;
-                        }
-                        
-                        // Allow strictly the temporary HTML file and explicit static assets under rendererDir/assets
-                        const isTmpHtml = resolvedFile === path.resolve(tmpFile);
-                        const isAllowedAsset = allowedStaticAssets.has(resolvedFile) || (resolvedFile.startsWith(assetsDir + path.sep) && !path.relative(assetsDir, resolvedFile).startsWith('..'));
-
-                        if (isTmpHtml || isAllowedAsset) {
-                            request.continue();
-                        } else {
-                            request.abort('accessdenied');
-                        }
-                    } catch (e) {
-                        request.abort('accessdenied');
-                    }
-                } else {
-                    request.abort('accessdenied');
-                }
-            } catch (err) {
-                // Request may have already been handled
-            }
-        });
-
-        page.on('console', msg => {
-            console_logs.push(`[${msg.type()}] ${msg.text()}`);
-        });
-
-        page.on('pageerror', err => {
-            const errStr = err.toString();
-            if (runtime_error) {
-                runtime_error += "\n" + errStr;
-            } else {
-                runtime_error = errStr;
-            }
-            if (errStr.includes('SyntaxError')) {
-                error_classification = 'PARSE_ERROR';
-            } else {
-                error_classification = 'RUNTIME_ERROR';
-            }
-        });
-
-        const templatePath = path.resolve(__dirname, 'template.html');
-        let htmlContent = fs.readFileSync(templatePath, 'utf8');
-        
-        let seedHook = '';
-        if (seed !== undefined && seed !== null) {
-            seedHook = `
-(function(s) {
-    let _seed = s >>> 0;
-    Math.random = function() {
-        _seed |= 0; _seed = _seed + 0x6D2B79F5 | 0;
-        let t = Math.imul(_seed ^ _seed >>> 15, 1 | _seed);
-        t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
-        return ((t ^ t >>> 14) >>> 0) / 4294967296;
-    };
-})(${seed});
-`;
-        }
-        htmlContent = htmlContent.replace('// SEED_INJECTION_HOOK', seedHook);
-
+function buildDemoSketch(code, seed, timeouts) {
         // Strip ES6 module imports and CommonJS requires so vm/eval never throws Cannot use import statement outside a module
         let preprocessedCode = code
             .replace(/^[ \t]*import\s+[\s\S]*?from\s+['"][^'"]+['"];?/gm, '// [stripped import]\n')
@@ -517,7 +407,7 @@ async function renderCode(code, seed, runId, options = {}) {
         }
         
         // Automated Lifecycle & WebGL Guard Hook
-        const autoSignalWrapper = `
+        return `
 // Intercept createCanvas to setup brush automatically
 (function() {
     function makeOmniProxy(fn) {
@@ -954,8 +844,123 @@ setTimeout(function() {
 }, ${timeouts.code_execution});
 `;
         
-        htmlContent = htmlContent.replace('// INJECT_CODE_HERE', autoSignalWrapper);
-        
+}
+
+async function renderCode(code, seed, runId, options = {}) {
+    while (recyclePromise) {
+        await recyclePromise;
+    }
+    activeRenders++;
+    let page = null;
+
+    // Security: sanitize runId to prevent directory traversal
+    const safeRunId = String(runId || 'render_' + Date.now()).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const tmpFile = path.resolve(__dirname, `tmp_${safeRunId}.html`);
+    let error_classification = 'SUCCESS';
+    let runtime_error = null;
+    let console_logs = [];
+
+    const timeouts = {
+        browser_startup: options.browser_startup_timeout_ms || 25000,
+        page_load: options.page_load_timeout_ms || 15000,
+        code_execution: options.code_execution_timeout_ms || 15000,
+        screenshot: options.screenshot_timeout_ms || 8000
+    };
+
+    try {
+        const b = await initBrowser();
+        page = await b.newPage();
+        page.setDefaultTimeout(timeouts.page_load);
+        await page.setViewport({ width: 800, height: 800, deviceScaleFactor: 1 });
+
+        await page.setRequestInterception(true);
+        const rendererDir = path.resolve(__dirname);
+        const assetsDir = path.resolve(rendererDir, 'assets');
+        const allowedStaticAssets = new Set([
+            path.resolve(assetsDir, 'p5.min.js'),
+            path.resolve(assetsDir, 'p5.brush.min.js')
+        ]);
+
+        page.on('request', request => {
+            try {
+                const url = request.url();
+                if (url.startsWith('data:')) {
+                    request.continue();
+                } else if (url.startsWith('file://')) {
+                    try {
+                        let fileUrlPath = new URL(url).pathname;
+                        if (process.platform === 'win32' && fileUrlPath.startsWith('/')) {
+                            fileUrlPath = fileUrlPath.slice(1);
+                        }
+                        const resolvedFile = path.resolve(decodeURIComponent(fileUrlPath));
+                        const relFromRenderer = path.relative(rendererDir, resolvedFile);
+
+                        // Deny any path traversal or files outside renderer directory
+                        if (relFromRenderer.startsWith('..') || path.isAbsolute(relFromRenderer)) {
+                            request.abort('accessdenied');
+                            return;
+                        }
+
+                        // Allow strictly the temporary HTML file and explicit static assets under rendererDir/assets
+                        const isTmpHtml = resolvedFile === path.resolve(tmpFile);
+                        const isAllowedAsset = allowedStaticAssets.has(resolvedFile) || (resolvedFile.startsWith(assetsDir + path.sep) && !path.relative(assetsDir, resolvedFile).startsWith('..'));
+
+                        if (isTmpHtml || isAllowedAsset) {
+                            request.continue();
+                        } else {
+                            request.abort('accessdenied');
+                        }
+                    } catch (e) {
+                        request.abort('accessdenied');
+                    }
+                } else {
+                    request.abort('accessdenied');
+                }
+            } catch (err) {
+                // Request may have already been handled
+            }
+        });
+
+        page.on('console', msg => {
+            console_logs.push(`[${msg.type()}] ${msg.text()}`);
+        });
+
+        page.on('pageerror', err => {
+            const errStr = err.toString();
+            if (runtime_error) {
+                runtime_error += "\n" + errStr;
+            } else {
+                runtime_error = errStr;
+            }
+            if (errStr.includes('SyntaxError')) {
+                error_classification = 'PARSE_ERROR';
+            } else {
+                error_classification = 'RUNTIME_ERROR';
+            }
+        });
+
+        const templatePath = path.resolve(__dirname, options.strict ? 'strict.html' : 'template.html');
+        let htmlContent = fs.readFileSync(templatePath, 'utf8');
+
+        let seedHook = '';
+        if (seed !== undefined && seed !== null) {
+            seedHook = `
+(function(s) {
+    let _seed = s >>> 0;
+    Math.random = function() {
+        _seed |= 0; _seed = _seed + 0x6D2B79F5 | 0;
+        let t = Math.imul(_seed ^ _seed >>> 15, 1 | _seed);
+        t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+        return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+})(${Number(seed) >>> 0});
+`;
+        }
+        htmlContent = htmlContent.replace('// SEED_INJECTION_HOOK', seedHook);
+
+        const sketch = options.strict ? strictSketch(code, seed) : buildDemoSketch(code, seed, timeouts);
+        htmlContent = htmlContent.replace('// INJECT_CODE_HERE', () => sketch);
+
         fs.writeFileSync(tmpFile, htmlContent);
 
         const fileUrl = 'file://' + tmpFile;

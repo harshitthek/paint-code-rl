@@ -24,7 +24,9 @@ from .components import (
 
 
 class RewardComposer:
-    def __init__(self, components: List[Any]):
+    def __init__(self, components: List[Any], *, gate_on_alignment=False, min_coverage=0.0):
+        self.gate_on_alignment = gate_on_alignment
+        self.min_coverage = min_coverage
         unpacked = []
         for c in components:
             if isinstance(c, tuple):
@@ -141,6 +143,16 @@ class RewardComposer:
 
             if res.error_state and error_class is None:
                 error_class = res.error_state
+
+        if self.gate_on_alignment:
+            by_name = {item.component_name: item for item in results}
+            alignment = by_name["prompt_alignment"].raw_score
+            metrics = by_name["visual_richness"].metadata
+            if not error_class and metrics.get("coverage_ratio", 0) < self.min_coverage:
+                error_class = "INSUFFICIENT_COVERAGE"
+            if not error_class and metrics.get("barcode_detected"):
+                error_class = "BARCODE_DETECTED"
+            total_score = 0.0 if error_class else alignment * total_score
 
         # Validate total
         if not math.isfinite(total_score):
